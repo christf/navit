@@ -2765,6 +2765,18 @@ void navit_speak(struct navit *this_) {
                            && item_is_equal_id(*item, this_->speech_last_item)
                            && !strcmp(this_->speech_last_text, attr.u.str);
                 if (*attr.u.str != '\0' && !repeated) {
+                    struct attr vattr, pattr, tattr;
+                    const char *time = "";
+                    if (navit_get_attr(this_, attr_vehicle, &vattr, NULL)) {
+                        if (vehicle_get_attr(vattr.u.vehicle, attr_position_coord_geo, &pattr, NULL)
+                            && vehicle_get_attr(vattr.u.vehicle, attr_position_time_iso8601, &tattr, NULL))
+                            time = tattr.u.str;
+                        else
+                            memset(&pattr, 0, sizeof(pattr));
+                        if (pattr.u.coord_geo)
+                            dbg(lvl_debug, "SPEECHPOS time=%s lat=%.6f lon=%.6f text='%s'", time,
+                                pattr.u.coord_geo->lat, pattr.u.coord_geo->lng, attr.u.str);
+                    }
                     this_->speech_last_item = *item;
                     this_->speech_last_level = level;
                     g_free(this_->speech_last_text);
