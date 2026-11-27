@@ -139,6 +139,9 @@ struct navit {
     struct route *route;
     struct navigation *navigation;
     struct speech *speech;
+    char *speech_last_text;
+    struct item speech_last_item;
+    long speech_last_level;
     struct tracking *tracking;
     int ready;
     struct window *win;
@@ -2370,6 +2373,8 @@ static void navit_mark_navigation_stopped(char *former_destination_file) {
  */
 void navit_set_destination(struct navit *this_, struct pcoord *c, const char *description, int async) {
     char *destination_file;
+    g_free(this_->speech_last_text);
+    this_->speech_last_text = NULL;
     destination_file = bookmarks_get_destination_file(TRUE);
     if (c) {
         this_->destination = *c;
@@ -2447,6 +2452,8 @@ void navit_add_destination_description(struct navit *this_, struct pcoord *c, co
  */
 void navit_set_destinations(struct navit *this_, struct pcoord *c, int count, const char *description, int async) {
     char *destination_file;
+    g_free(this_->speech_last_text);
+    this_->speech_last_text = NULL;
     if (c && count) {
         this_->destination = c[count - 1];
         this_->destination_valid = 1;
@@ -2728,7 +2735,7 @@ void navit_speak(struct navit *this_) {
     struct map *map = NULL;
     struct map_rect *mr = NULL;
     struct item *item;
-    struct attr attr;
+    struct attr attr, level_attr;
     char **alts = NULL;
 
     if (!speech_get_attr(this_->speech, attr_active, &attr, NULL))
@@ -2747,25 +2754,40 @@ void navit_speak(struct navit *this_) {
         /* Note: all announcement texts are prepared when the route is built (see
          * navit_nav_status_callback()); there is deliberately no preparation here. */
 
-        if (item && item_attr_get(item, attr_navigation_speech, &attr)) {
-            if (*attr.u.str != '\0') {
-                if (nav)
-                    alts = navigation_get_speech_alternatives(nav);
-                if (alts && alts[0]) {
-                    /* Prepend the primary text to the alternatives. */
-                    const char **texts = g_new(const char *, g_strv_length(alts) + 2);
-                    int i;
-                    texts[0] = attr.u.str;
-                    for (i = 0; alts[i]; i++)
-                        texts[i + 1] = alts[i];
-                    texts[i + 1] = NULL;
-                    speech_say_alternates(this_->speech, texts);
-                    g_free(texts);
-                } else
-                    speech_say(this_->speech, attr.u.str);
-                navit_add_message(this_, attr.u.str);
+        if (item) {
+            long level = -1;
+            int repeated;
+
+            if (item_attr_get(item, attr_level, &level_attr))
+                level = level_attr.u.num;
+            if (item_attr_get(item, attr_navigation_speech, &attr)) {
+                repeated = this_->speech_last_text && level == this_->speech_last_level
+                           && item_is_equal_id(*item, this_->speech_last_item)
+                           && !strcmp(this_->speech_last_text, attr.u.str);
+                if (*attr.u.str != '\0' && !repeated) {
+                    this_->speech_last_item = *item;
+                    this_->speech_last_level = level;
+                    g_free(this_->speech_last_text);
+                    this_->speech_last_text = g_strdup(attr.u.str);
+                    if (nav)
+                        alts = navigation_get_speech_alternatives(nav);
+                    if (alts && alts[0]) {
+                        /* Prepend the primary text to the alternatives. */
+                        const char **texts = g_new(const char *, g_strv_length(alts) + 2);
+                        int i;
+                        texts[0] = attr.u.str;
+                        for (i = 0; alts[i]; i++)
+                            texts[i + 1] = alts[i];
+                        texts[i + 1] = NULL;
+                        speech_say_alternates(this_->speech, texts);
+                        g_free(texts);
+                    } else
+                        speech_say(this_->speech, attr.u.str);
+                    navit_add_message(this_, attr.u.str);
+                }
+                if (*attr.u.str != '\0')
+                    navit_textfile_debug_log(this_, "type=announcement label=\"%s\"", attr.u.str);
             }
-            navit_textfile_debug_log(this_, "type=announcement label=\"%s\"", attr.u.str);
         }
         map_rect_destroy(mr);
     }
@@ -2785,8 +2807,11 @@ static void navit_nav_status_callback(struct navit *this_) {
 
     if (!nav || !navit_object_get_attr((struct navit_object *)nav, attr_nav_status, &attr, NULL))
         return;
-    if (attr.u.num == status_routing)
+    if (attr.u.num == status_routing) {
+        g_free(this_->speech_last_text);
+        this_->speech_last_text = NULL;
         navit_prepare_speech_route(this_);
+    }
 }
 
 static void navit_window_roadbook_update(struct navit *this_) {
@@ -5088,6 +5113,7 @@ void navit_destroy(struct navit *this_) {
     this_->vehicleprofiles = NULL;
 
     navit_lang_pref_free(this_->lang_pref);
+    g_free(this_->speech_last_text);
     g_free(this_->default_layout_name);
     g_free(this_);
 }
