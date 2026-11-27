@@ -39,11 +39,11 @@
 #include "coord.h"
 #include "debug.h"
 #include "event.h"
+#include "font_provider.h"
 #include "graphics.h"
 #include "item.h"
 #include "keys.h"
 #include "navit.h"
-#include "navit/font/freetype/font_freetype.h"
 #include "plugin.h"
 #include "point.h"
 #include "transform.h"
@@ -109,6 +109,12 @@ enum draw_cmd_type {
     CMD_STENCIL_END,   /* disable stencil test */
 };
 
+#define GTKGL_MAX_CLIP_PASSES 5
+
+struct clip_rect {
+    int x, y, w, h;
+};
+
 /* A batched draw command — carries per-command color and clip state */
 typedef struct {
     enum draw_cmd_type type;
@@ -118,6 +124,7 @@ typedef struct {
     float r, g, b, a;                   /* color for this command */
     float linewidth;                    /* for the line commands (CMD_LINES/STRIP/LOOP) */
     int clip_x, clip_y, clip_w, clip_h; /* for CMD_CLIP_RECT */
+    int clip_pass;                      /* 1 or 2 when one of two clip rectangles */
     /* Screen-space bounds of the command's vertices, used to skip geometry that cannot touch the
      * region being rendered. */
     float min_x, min_y, max_x, max_y;
@@ -133,6 +140,8 @@ struct line_run {
 
 /* Graphics GC (drawing context — color, linewidth, dashes) */
 struct graphics_gc_priv {
+    struct graphics_priv *gr;
+    struct graphics_image_priv *texture;
     float fr, fg, fb, fa;
     float br, bg, bb, ba;
     struct color c;
@@ -148,6 +157,7 @@ struct graphics_image_priv {
     int w, h;
     unsigned char *pixels;
     int stride;
+    int repeat;
 };
 
 /* Deferred texture deletion */
@@ -186,6 +196,7 @@ struct graphics_priv {
     GLuint msaa_color_rb;
     GLuint msaa_stencil_rb;
     int msaa_samples;
+    int msaa_requested;
     GLenum msaa_color_format;
     int msaa_alloc_w, msaa_alloc_h;
 
@@ -202,6 +213,9 @@ struct graphics_priv {
     GLuint map_stencil_rb;
     int map_alloc_w, map_alloc_h;
     int map_valid;
+    int map_shift_x, map_shift_y;
+    int clip_used;
+    int clip_passes;
     int render_margin; /* logical margin kept around the viewport in the map texture */
 
     /* MVP matrix */
@@ -260,7 +274,7 @@ struct graphics_priv {
     struct navit *nav;
     struct callback_list *cbl;
     struct window window;
-    struct font_freetype_methods freetype_methods;
+    struct font_provider *font_provider;
 
     /* Window state */
     int delay;
@@ -291,13 +305,30 @@ struct graphics_priv {
     int touch_drag;
 };
 
+static void queue_render(struct graphics_priv *gr) {
+    GtkWidget *widget = gr && gr->glarea ? gr->glarea : NULL;
+    if (!widget)
+        return;
+    gtk_widget_queue_draw(widget);
+#if GTK_CHECK_VERSION(4, 14, 0)
+    gtk_gl_area_queue_render(GTK_GL_AREA(widget));
+#endif
+    GdkFrameClock *clock = gtk_widget_get_frame_clock(widget);
+    if (clock)
+        gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_PAINT);
+}
+
 /* Forward declarations */
-static struct graphics_priv *graphics_gtkglarea_new_helper(struct graphics_methods *meth);
+static struct graphics_priv *graphics_gtkglarea_new_helper(struct graphics_methods *meth,
+                                                           struct font_provider *font_provider);
 static void get_data_window(struct graphics_priv *this, unsigned int xid);
 static void msaa_destroy(struct graphics_priv *gr);
+static void msaa_reconfigure(struct graphics_priv *gr, int samples);
 static void map_destroy(struct graphics_priv *gr);
 static void exec_draw_cmds(struct graphics_priv *gr, DrawCmd *commands, int cmd_count, Vertex *vertices,
-                           int vertex_count, GLuint vbo, float *mvp);
+                           int vertex_count, GLuint vbo, float *mvp, int clip_pass);
+static void queue_render(struct graphics_priv *gr);
+static void ensure_image_texture(struct graphics_priv *gr, struct graphics_image_priv *img);
 
 /* ----------------------------------------------------------------
  * GL shader helpers
@@ -393,11 +424,11 @@ static void compute_mvp(struct graphics_priv *gr, float *out) {
     mvp_ortho(out, 0, gr->width, (float)gr->height, 0, -1.0f, 1.0f);
 
     /* Drag offset is a pure screen-space translation */
-    if (gr->dx || gr->dy) {
+    if (gr->dx || gr->dy || gr->map_shift_x || gr->map_shift_y) {
         float d[16];
         mvp_identity(d);
-        d[12] = gr->dx;
-        d[13] = gr->dy;
+        d[12] = gr->dx + gr->map_shift_x;
+        d[13] = gr->dy + gr->map_shift_y;
         mvp_mul(tmp, out, d);
         memcpy(out, tmp, sizeof(tmp));
     }
@@ -686,6 +717,23 @@ static int submit_vertices(struct graphics_priv *gr, enum draw_cmd_type type, GL
     return first;
 }
 
+static void ensure_image_texture(struct graphics_priv *gr, struct graphics_image_priv *img) {
+    (void)gr;
+    if (!img || img->tex || !img->pixels)
+        return;
+    GLenum wrap = img->repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+    glGenTextures(1, &img->tex);
+    glBindTexture(GL_TEXTURE_2D, img->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img->pixels);
+    g_free(img->pixels);
+    img->pixels = NULL;
+}
+
 /* ----------------------------------------------------------------
  * Graphics GC methods
  * ---------------------------------------------------------------- */
@@ -719,8 +767,20 @@ static void gc_set_background(struct graphics_gc_priv *gc, struct color *c) {
     gc->bg_color = *c;
 }
 
+static void gc_set_texture(struct graphics_gc_priv *gc, struct graphics_image_priv *img) {
+    gc->texture = img;
+    if (!img)
+        return;
+    img->repeat = 1;
+    if (img->tex) {
+        glBindTexture(GL_TEXTURE_2D, img->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+}
+
 static struct graphics_gc_methods gc_methods = {
-    gc_destroy, gc_set_linewidth, gc_set_dashes, gc_set_foreground, gc_set_background, NULL, /* gc_set_texture */
+    gc_destroy, gc_set_linewidth, gc_set_dashes, gc_set_foreground, gc_set_background, gc_set_texture,
 };
 
 /* ----------------------------------------------------------------
@@ -753,7 +813,7 @@ static void draw_mode(struct graphics_priv *gr, enum draw_mode_num mode) {
                 struct graphics_priv *root = gr;
                 while (root->parent)
                     root = root->parent;
-                gtk_widget_queue_draw(root->glarea);
+                queue_render(root);
                 return;
             }
             gr->draw_depth--;
@@ -781,7 +841,7 @@ static void draw_mode(struct graphics_priv *gr, enum draw_mode_num mode) {
     if (mode == draw_mode_end) {
         if (gr->draw_depth <= 1) {
             gr->draw_depth = 0;
-            gtk_widget_queue_draw(gr->glarea);
+            queue_render(gr);
             return; /* Final or unbalanced end */
         }
         gr->draw_depth--;
@@ -858,12 +918,27 @@ static int point_in_triangle(int ax, int ay, int bx, int by, int cx, int cy, int
     return (d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0);
 }
 
+static Vertex polygon_vertex(struct point *p, struct graphics_image_priv *texture) {
+    Vertex v = {p->x, p->y, 0.0f, 0.0f};
+    if (texture && texture->w > 0 && texture->h > 0) {
+        v.u = (float)p->x / texture->w;
+        v.v = (float)p->y / texture->h;
+    }
+    return v;
+}
+
 static void draw_polygon(struct graphics_priv *gr, struct graphics_gc_priv *gc, struct point *p, int count) {
+    struct graphics_image_priv *texture = gc->texture;
+    GLuint tex = 0;
     if (gr->parent && !gr->overlay_enabled)
         return;
     if (count < 3)
         return;
     submit_color(gr, gc);
+    if (texture) {
+        ensure_image_texture(gr, texture);
+        tex = texture->tex;
+    }
 
     /* Copy to local buffer, strip the closing point and collapse points at most one pixel
      * apart. Where two boundary arcs meet tangentially - the cusp of a crescent - rounding
@@ -951,15 +1026,9 @@ static void draw_polygon(struct graphics_priv *gr, struct graphics_gc_priv *gc, 
                 continue;
 
             int vi = tri_count * 3;
-            verts[vi].x = tmp[idx[prev]].x;
-            verts[vi].y = tmp[idx[prev]].y;
-            verts[vi].u = verts[vi].v = 0;
-            verts[vi + 1].x = tmp[idx[i]].x;
-            verts[vi + 1].y = tmp[idx[i]].y;
-            verts[vi + 1].u = verts[vi + 1].v = 0;
-            verts[vi + 2].x = tmp[idx[next]].x;
-            verts[vi + 2].y = tmp[idx[next]].y;
-            verts[vi + 2].u = verts[vi + 2].v = 0;
+            verts[vi] = polygon_vertex(&tmp[idx[prev]], texture);
+            verts[vi + 1] = polygon_vertex(&tmp[idx[i]], texture);
+            verts[vi + 2] = polygon_vertex(&tmp[idx[next]], texture);
             tri_count++;
 
             memmove(&idx[i], &idx[i + 1], (rem - i - 1) * sizeof(int));
@@ -997,20 +1066,14 @@ static void draw_polygon(struct graphics_priv *gr, struct graphics_gc_priv *gc, 
         dbg(lvl_warning, "ear clipping stalled with %d of %d vertices left, filling the remainder as a fan", rem, n);
         for (int i = 1; i < rem - 1; i++) {
             int vi = tri_count * 3;
-            verts[vi].x = tmp[idx[0]].x;
-            verts[vi].y = tmp[idx[0]].y;
-            verts[vi].u = verts[vi].v = 0;
-            verts[vi + 1].x = tmp[idx[i]].x;
-            verts[vi + 1].y = tmp[idx[i]].y;
-            verts[vi + 1].u = verts[vi + 1].v = 0;
-            verts[vi + 2].x = tmp[idx[i + 1]].x;
-            verts[vi + 2].y = tmp[idx[i + 1]].y;
-            verts[vi + 2].u = verts[vi + 2].v = 0;
+            verts[vi] = polygon_vertex(&tmp[idx[0]], texture);
+            verts[vi + 1] = polygon_vertex(&tmp[idx[i]], texture);
+            verts[vi + 2] = polygon_vertex(&tmp[idx[i + 1]], texture);
             tri_count++;
         }
     }
 
-    submit_vertices(gr, CMD_TRIANGLES, 0, verts, tri_count * 3);
+    submit_vertices(gr, CMD_TRIANGLES, tex, verts, tri_count * 3);
     g_free(verts);
     g_free(idx);
     gr->dirty = 1;
@@ -1032,137 +1095,70 @@ static float snap_device(float v, float sc) {
     return roundf(v * sc) / sc;
 }
 
-static void display_text_draw(struct font_freetype_text *text, struct graphics_priv *gr, struct graphics_gc_priv *fg,
-                              struct graphics_gc_priv *bg, struct point *p) {
-    int i, x, y, stride, sc = effective_scale(gr);
-    float fsc = sc;
-    struct font_freetype_glyph *g, **gp;
-    struct color transparent = {0x0000, 0x0000, 0x0000, 0x0000};
-    struct color black = fg->c;
-    struct color white = bg ? bg->c : (struct color){0xffff, 0xffff, 0xffff, 0xffff};
+static void draw_font_bitmap(struct graphics_priv *gr, struct font_bitmap *item, struct point *p) {
+    float fsc = (float)effective_scale(gr);
+    float x, y, w, h;
+    GLuint tex;
+    if (!item || !item->data || item->w <= 0 || item->h <= 0)
+        return;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, item->w, item->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, item->data);
+    x = snap_device(p->x + item->x, fsc);
+    y = snap_device(p->y + item->y, fsc);
+    w = snap_device(item->quad_w, fsc);
+    h = snap_device(item->quad_h, fsc);
+    gr->cur_r = gr->cur_g = gr->cur_b = gr->cur_a = 1.0f;
+    Vertex verts[6] = {
+        {x,     y,     0, 0},
+        {x + w, y,     1, 0},
+        {x + w, y + h, 1, 1},
+        {x,     y,     0, 0},
+        {x + w, y + h, 1, 1},
+        {x,     y + h, 0, 1},
+    };
+    submit_vertices(gr, CMD_TEXTURED_QUADS, tex, verts, 6);
+    queue_tex_delete(gr, tex);
+    gr->dirty = 1;
+}
 
-    if (bg) {
-        if (COLOR_IS_WHITE(black) && COLOR_IS_BLACK(white)) {
-            black = (struct color){65535, 65535, 65535, 65535};
-            white = (struct color){0, 0, 0, 65535};
-        } else if (COLOR_IS_BLACK(black) && COLOR_IS_WHITE(white)) {
-            white = (struct color){65535, 65535, 65535, 65535};
-            black = (struct color){0, 0, 0, 65535};
-        }
-    } else {
-        white = (struct color){0, 0, 0, 0};
+static struct graphics_font_priv *font_new(struct graphics_priv *gr, struct graphics_font_methods *meth, char *font,
+                                           int size, int flags) {
+    if (!gr->font_provider)
+        return NULL;
+    return gr->font_provider->font_new(gr->font_provider->priv, meth, font, size, flags);
+}
+
+static void font_get_text_bbox(struct graphics_priv *gr, struct graphics_font_priv *font, char *text, int dx, int dy,
+                               struct point *ret, int estimate) {
+    if (!gr->font_provider || !font) {
+        memset(ret, 0, 4 * sizeof(struct point));
+        return;
     }
-
-    /* Draw shadow/background glyphs */
-    gp = text->glyph;
-    i = text->glyph_count;
-    x = p->x << 6;
-    y = p->y << 6;
-    while (i-- > 0) {
-        g = *gp++;
-        if (g->w && g->h && bg) {
-            /* The halo must stay one logical pixel wide. The glyph is rasterized at the device
-             * pixel density, so a one-device-pixel halo would shrink to 1/sc of a logical pixel;
-             * dilate by sc instead. The quad below already spans 2*sc device pixels (its -1.0f
-             * and +2.0f offsets are logical), so texture and quad stay in step. */
-            stride = (g->w + 2 * sc) * 4;
-            unsigned char *shadow = g_malloc(stride * (g->h + 2 * sc));
-            gr->freetype_methods.get_shadow(g, shadow, stride, &white, &transparent, sc);
-
-            /* Upload shadow as GL texture and draw */
-            GLuint tex;
-            glGenTextures(1, &tex);
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g->w + 2 * sc, g->h + 2 * sc, 0, GL_BGRA, GL_UNSIGNED_BYTE, shadow);
-
-            float gx = snap_device((float)(x >> 6) + (float)g->x / (fsc * 64.0f) - 1.0f, fsc);
-            float gy = snap_device((float)(y >> 6) + (float)g->y / (fsc * 64.0f) - 1.0f, fsc);
-            float gw = snap_device((float)g->w / fsc + 2.0f, fsc);
-            float gh = snap_device((float)g->h / fsc + 2.0f, fsc);
-            gr->cur_r = gr->cur_g = gr->cur_b = 1.0f;
-            gr->cur_a = 1.0f;
-            Vertex verts[6] = {
-                {gx,      gy,      0, 0},
-                {gx + gw, gy,      1, 0},
-                {gx + gw, gy + gh, 1, 1},
-                {gx,      gy,      0, 0},
-                {gx + gw, gy + gh, 1, 1},
-                {gx,      gy + gh, 0, 1},
-            };
-            submit_vertices(gr, CMD_TEXTURED_QUADS, tex, verts, 6);
-            g_free(shadow);
-            queue_tex_delete(gr, tex);
-            gr->dirty = 1;
-        }
-        x += g->dx / sc;
-        y += g->dy / sc;
-    }
-
-    /* Draw foreground glyphs */
-    x = p->x << 6;
-    y = p->y << 6;
-    gp = text->glyph;
-    i = text->glyph_count;
-    while (i-- > 0) {
-        g = *gp++;
-        if (g->w && g->h) {
-            stride = g->w * 4;
-            unsigned char *glyph = g_malloc(stride * g->h);
-            gr->freetype_methods.get_glyph(g, glyph, stride, &black, bg ? &white : &transparent, &transparent);
-
-            GLuint tex;
-            glGenTextures(1, &tex);
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g->w, g->h, 0, GL_BGRA, GL_UNSIGNED_BYTE, glyph);
-
-            float gx = snap_device((float)(x >> 6) + (float)g->x / (fsc * 64.0f), fsc);
-            float gy = snap_device((float)(y >> 6) + (float)g->y / (fsc * 64.0f), fsc);
-            float gw = snap_device((float)g->w / fsc, fsc);
-            float gh = snap_device((float)g->h / fsc, fsc);
-            gr->cur_r = gr->cur_g = gr->cur_b = 1.0f;
-            gr->cur_a = 1.0f;
-            Vertex verts[6] = {
-                {gx,      gy,      0, 0},
-                {gx + gw, gy,      1, 0},
-                {gx + gw, gy + gh, 1, 1},
-                {gx,      gy,      0, 0},
-                {gx + gw, gy + gh, 1, 1},
-                {gx,      gy + gh, 0, 1},
-            };
-            submit_vertices(gr, CMD_TEXTURED_QUADS, tex, verts, 6);
-            g_free(glyph);
-            queue_tex_delete(gr, tex);
-            gr->dirty = 1;
-        }
-        x += g->dx / sc;
-        y += g->dy / sc;
-    }
+    gr->font_provider->get_text_bbox(gr->font_provider->priv, font, text, dx, dy, ret, estimate);
 }
 
 static void draw_text(struct graphics_priv *gr, struct graphics_gc_priv *fg, struct graphics_gc_priv *bg,
                       struct graphics_font_priv *font, char *text, struct point *p, int dx, int dy) {
-    if (!font) {
+    struct font_layout *layout;
+    if (!font || !gr->font_provider) {
         dbg(lvl_error, "no font, returning");
         return;
     }
     if (gr->parent && !gr->overlay_enabled)
         return;
-    /* dx/dy form a unit rotation matrix (0x10000 == 1.0); scaling both by the monitor factor
-     * makes freetype rasterize each glyph at device resolution while display_text_draw divides
-     * the resulting metrics back to logical size, so labels stay sharp on hidpi screens. */
-    int sc = effective_scale(gr);
-    struct font_freetype_text *t;
-    t = gr->freetype_methods.text_new(text, (struct font_freetype_font *)font, dx * sc, dy * sc);
-    display_text_draw(t, gr, fg, bg, p);
-    gr->freetype_methods.text_destroy(t);
+    layout = gr->font_provider->layout(gr->font_provider->priv, font, text, dx, dy, effective_scale(gr), &fg->c,
+                                       bg ? &bg->c : NULL);
+    if (!layout)
+        return;
+    for (int i = 0; i < layout->count; i++)
+        draw_font_bitmap(gr, &layout->items[i], p);
+    gr->font_provider->layout_destroy(gr->font_provider->priv, layout);
 }
 
 static void draw_image(struct graphics_priv *gr, struct graphics_gc_priv *fg, struct point *p,
@@ -1172,19 +1168,7 @@ static void draw_image(struct graphics_priv *gr, struct graphics_gc_priv *fg, st
     if (gr->parent && !gr->overlay_enabled)
         return;
 
-    /* Lazy GL texture upload */
-    if (!img->tex && img->pixels) {
-        glGenTextures(1, &img->tex);
-        glBindTexture(GL_TEXTURE_2D, img->tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img->pixels);
-        g_free(img->pixels);
-        img->pixels = NULL;
-    }
-
+    ensure_image_texture(gr, img);
     if (!img->tex)
         return;
 
@@ -1203,7 +1187,48 @@ static void draw_image(struct graphics_priv *gr, struct graphics_gc_priv *fg, st
 
 static void draw_image_warp(struct graphics_priv *gr, struct graphics_gc_priv *fg, struct point *p, int count,
                             struct graphics_image_priv *img) {
-    /* TODO: textured quad with 4-point transform */
+    struct point a, b, c, d;
+    Vertex verts[6];
+    (void)fg;
+    if (!img || (gr->parent && !gr->overlay_enabled) || count < 1)
+        return;
+    ensure_image_texture(gr, img);
+    if (!img->tex)
+        return;
+    if (count >= 3) {
+        a = p[0];
+        b.x = p[1].x;
+        b.y = p[1].y;
+        c.x = p[1].x + p[2].x - p[0].x;
+        c.y = p[1].y + p[2].y - p[0].y;
+        d.x = p[2].x;
+        d.y = p[2].y;
+    } else if (count == 2) {
+        a = p[0];
+        b.x = p[1].x;
+        b.y = p[0].y;
+        c.x = p[1].x;
+        c.y = p[1].y;
+        d.x = p[0].x;
+        d.y = p[1].y;
+    } else {
+        a.x = p[0].x - img->w / 2;
+        a.y = p[0].y - img->h / 2;
+        b.x = a.x + img->w;
+        b.y = a.y;
+        c.x = b.x;
+        c.y = a.y + img->h;
+        d.x = a.x;
+        d.y = c.y;
+    }
+    verts[0] = (Vertex){a.x, a.y, 0.0f, 0.0f};
+    verts[1] = (Vertex){b.x, b.y, 1.0f, 0.0f};
+    verts[2] = (Vertex){c.x, c.y, 1.0f, 1.0f};
+    verts[3] = verts[0];
+    verts[4] = verts[2];
+    verts[5] = (Vertex){d.x, d.y, 0.0f, 1.0f};
+    gr->cur_r = gr->cur_g = gr->cur_b = gr->cur_a = 1.0f;
+    submit_vertices(gr, CMD_TEXTURED_QUADS, img->tex, verts, 6);
     gr->dirty = 1;
 }
 
@@ -1225,21 +1250,15 @@ static void draw_drag(struct graphics_priv *gr, struct point *p) {
     }
     /* The offset only shifts the retained texture at present time, so queue the present here;
      * the caller may skip its draw_mode_end while a display-list replay owns the open frame. */
-    gtk_widget_queue_draw(gr->glarea);
+    queue_render(gr);
 }
 
 static int emit_cmd(struct graphics_priv *gr, enum draw_cmd_type type) {
     ensure_cmd_capacity(gr, gr->cmd_count + 1);
     if (gr->cmd_count >= gr->cmd_capacity)
         return -1;
+    memset(&gr->commands[gr->cmd_count], 0, sizeof(gr->commands[gr->cmd_count]));
     gr->commands[gr->cmd_count].type = type;
-    gr->commands[gr->cmd_count].tex = 0;
-    gr->commands[gr->cmd_count].first = 0;
-    gr->commands[gr->cmd_count].count = 0;
-    gr->commands[gr->cmd_count].min_x = 0;
-    gr->commands[gr->cmd_count].min_y = 0;
-    gr->commands[gr->cmd_count].max_x = 0;
-    gr->commands[gr->cmd_count].max_y = 0;
     gr->cmd_count++;
     return 0;
 }
@@ -1341,6 +1360,7 @@ static void image_free(struct graphics_priv *gr, struct graphics_image_priv *img
 
 static struct graphics_gc_priv *gc_new(struct graphics_priv *gr, struct graphics_gc_methods *meth) {
     struct graphics_gc_priv *gc = g_new0(struct graphics_gc_priv, 1);
+    gc->gr = gr;
     gc->fr = 1.0f;
     gc->fg = 1.0f;
     gc->fb = 1.0f;
@@ -1356,7 +1376,9 @@ static void background_gc(struct graphics_priv *gr, struct graphics_gc_priv *gc)
 
 static struct graphics_priv *overlay_new(struct graphics_priv *gr, struct graphics_methods *meth, struct point *p,
                                          int w, int h, int wraparound) {
-    struct graphics_priv *this = graphics_gtkglarea_new_helper(meth);
+    struct graphics_priv *this = graphics_gtkglarea_new_helper(meth, gr->font_provider);
+    if (!this)
+        return NULL;
     this->parent = gr;
     this->p = *p;
     this->width = w;
@@ -1389,6 +1411,138 @@ static void set_display_rotation(struct graphics_priv *gr, double angle_degrees,
     gr->display_rotation = angle_degrees;
     gr->rotation_center_x = center_x;
     gr->rotation_center_y = center_y;
+}
+
+static int clip_rect_device(struct graphics_priv *gr, struct point *p, int w, int h, struct clip_rect *out) {
+    struct graphics_priv *root = gr;
+    int sc, sh, map_w, map_h;
+    while (root->parent)
+        root = root->parent;
+    sc = effective_scale(gr);
+    sh = root->height + 2 * root->render_margin;
+    map_w = root->phys_w + 2 * root->render_margin * sc;
+    map_h = root->phys_h + 2 * root->render_margin * sc;
+    out->x = (p->x - root->map_shift_x) * sc;
+    out->y = (sh - (p->y - root->map_shift_y) - h) * sc;
+    out->w = w * sc;
+    out->h = h * sc;
+    if (out->x < 0) {
+        out->w += out->x;
+        out->x = 0;
+    }
+    if (out->y < 0) {
+        out->h += out->y;
+        out->y = 0;
+    }
+    if (out->x >= map_w || out->y >= map_h || out->w <= 0 || out->h <= 0)
+        return 0;
+    if (out->x + out->w > map_w)
+        out->w = map_w - out->x;
+    if (out->y + out->h > map_h)
+        out->h = map_h - out->y;
+    return 1;
+}
+
+static void emit_clip_device_rect(struct graphics_priv *gr, struct clip_rect *r, int pass) {
+    if (emit_cmd(gr, CMD_CLIP_RECT))
+        return;
+    gr->commands[gr->cmd_count - 1].clip_x = r->x;
+    gr->commands[gr->cmd_count - 1].clip_y = r->y;
+    gr->commands[gr->cmd_count - 1].clip_w = r->w;
+    gr->commands[gr->cmd_count - 1].clip_h = r->h;
+    gr->commands[gr->cmd_count - 1].clip_pass = pass;
+}
+
+static void emit_empty_clip(struct graphics_priv *gr, int pass) {
+    struct clip_rect empty = {0, 0, 0, 0};
+    emit_clip_device_rect(gr, &empty, pass);
+}
+
+static int clip_rect_subtract(struct clip_rect r, struct clip_rect cut, struct clip_rect *out) {
+    int ix = r.x > cut.x ? r.x : cut.x;
+    int iy = r.y > cut.y ? r.y : cut.y;
+    int ax = r.x + r.w < cut.x + cut.w ? r.x + r.w : cut.x + cut.w;
+    int ay = r.y + r.h < cut.y + cut.h ? r.y + r.h : cut.y + cut.h;
+    int iw = ax - ix, ih = ay - iy;
+    int n = 0;
+    if (iw <= 0 || ih <= 0) {
+        out[n++] = r;
+        return n;
+    }
+    if (r.x < ix)
+        out[n++] = (struct clip_rect){r.x, r.y, ix - r.x, r.h};
+    if (ax < r.x + r.w)
+        out[n++] = (struct clip_rect){ax, r.y, r.x + r.w - ax, r.h};
+    if (r.y < iy)
+        out[n++] = (struct clip_rect){ix, r.y, iw, iy - r.y};
+    if (ay < r.y + r.h)
+        out[n++] = (struct clip_rect){ix, ay, iw, r.y + r.h - ay};
+    return n;
+}
+
+static void set_clip(struct graphics_priv *gr, struct point *p, int w, int h) {
+    struct clip_rect r;
+    int pass = 1;
+    if (gr->parent && !gr->overlay_enabled)
+        return;
+    if (emit_cmd(gr, CMD_CLIP_ON))
+        return;
+    if (!clip_rect_device(gr, p, w, h, &r)) {
+        emit_empty_clip(gr, pass++);
+        gr->clip_used = 1;
+        gr->clip_passes = pass - 1;
+        return;
+    }
+    emit_clip_device_rect(gr, &r, pass++);
+    gr->clip_used = 1;
+    gr->clip_passes = pass - 1;
+}
+
+static void set_clip_rects(struct graphics_priv *gr, struct point *p1, int w1, int h1, struct point *p2, int w2,
+                           int h2) {
+    struct clip_rect r1, r2, pieces[4];
+    int pass = 1, valid1, valid2, n, i;
+    if (gr->parent && !gr->overlay_enabled)
+        return;
+    if (emit_cmd(gr, CMD_CLIP_ON))
+        return;
+    valid1 = w1 > 0 && h1 > 0 && clip_rect_device(gr, p1, w1, h1, &r1);
+    valid2 = w2 > 0 && h2 > 0 && clip_rect_device(gr, p2, w2, h2, &r2);
+    if (valid1 && pass <= GTKGL_MAX_CLIP_PASSES)
+        emit_clip_device_rect(gr, &r1, pass++);
+    if (valid2) {
+        if (valid1)
+            n = clip_rect_subtract(r2, r1, pieces);
+        else {
+            pieces[0] = r2;
+            n = 1;
+        }
+        for (i = 0; i < n && pass <= GTKGL_MAX_CLIP_PASSES; i++)
+            emit_clip_device_rect(gr, &pieces[i], pass++);
+    }
+    if (pass == 1)
+        emit_empty_clip(gr, pass++);
+    gr->clip_used = 1;
+    gr->clip_passes = pass - 1;
+}
+
+static void clear_clip(struct graphics_priv *gr) {
+    if (gr->parent && !gr->overlay_enabled)
+        return;
+    emit_cmd(gr, CMD_CLIP_OFF);
+}
+
+static int scroll(struct graphics_priv *gr, int dx, int dy) {
+    if (gr->parent)
+        return 0;
+    gr->map_shift_x += dx;
+    gr->map_shift_y += dy;
+    queue_render(gr);
+    return 1;
+}
+
+static void freeze_display_rotation(struct graphics_priv *gr) {
+    (void)gr;
 }
 
 static int set_clipboard(struct graphics_priv *gr, const char *text) {
@@ -1465,6 +1619,9 @@ static int set_attr(struct graphics_priv *gr, struct attr *attr) {
     case attr_windowid:
         get_data_window(gr, attr->u.num);
         return 1;
+    case attr_msaa_samples:
+        msaa_reconfigure(gr, attr->u.num);
+        return 1;
     default:
         return 0;
     }
@@ -1517,6 +1674,10 @@ static void graphics_destroy(struct graphics_priv *gr) {
     g_free(gr->batch_commands);
     g_free(gr->index_buf);
     g_free(gr->line_runs);
+    if (!gr->parent && gr->font_provider) {
+        gr->font_provider->destroy(gr->font_provider->priv);
+        g_free(gr->font_provider);
+    }
     g_free(gr);
 }
 
@@ -1535,10 +1696,6 @@ static void graphics_destroy(struct graphics_priv *gr) {
  * either, rendering stays direct and the buffers are never allocated.
  * ---------------------------------------------------------------- */
 
-/* 2x instead of 4x: the map framebuffer is padded to the full pan prefetch margin, so a fourth
- * sample would multiply a much larger allocation. 2x still removes the worst line aliasing. */
-#define GTKGL_MSAA_SAMPLES 2
-
 static int msaa_supported(void) {
     if (epoxy_gl_version() >= 30)
         return 1;
@@ -1546,20 +1703,32 @@ static int msaa_supported(void) {
            && epoxy_has_gl_extension("GL_EXT_framebuffer_blit");
 }
 
+static int msaa_max_samples(void) {
+    GLint max = 0;
+    if (epoxy_gl_version() >= 30)
+        glGetIntegerv(GL_MAX_SAMPLES, &max);
+    else if (epoxy_has_gl_extension("GL_EXT_framebuffer_multisample"))
+        glGetIntegerv(GL_MAX_SAMPLES_EXT, &max);
+    return max > 0 ? max : 0;
+}
+
 static void msaa_setup(struct graphics_priv *gr) {
-    if (!msaa_supported()) {
+    int max;
+    if (gr->msaa_requested <= 0) {
+        dbg(lvl_debug, "gtkglarea: MSAA disabled");
+        return;
+    }
+    if (!msaa_supported() || !(max = msaa_max_samples())) {
         dbg(lvl_debug, "gtkglarea: no multisample framebuffer support, MSAA disabled");
         return;
     }
-    /* RGBA8 keeps the full 8-bit-per-channel output the Cairo backend produces; RGBA4 would
-     * band the map colours. RGBA8 renderbuffer storage needs ES 3.0 or OES_rgb8_rgba8. */
     gr->msaa_color_format = (epoxy_gl_version() >= 30 || epoxy_has_gl_extension("GL_OES_rgb8_rgba8")) ? GL_RGBA8
                                                                                                       : GL_RGBA4;
 
     glGenFramebuffers(1, &gr->msaa_fbo);
     glGenRenderbuffers(1, &gr->msaa_color_rb);
     glGenRenderbuffers(1, &gr->msaa_stencil_rb);
-    gr->msaa_samples = GTKGL_MSAA_SAMPLES;
+    gr->msaa_samples = gr->msaa_requested > max ? max : gr->msaa_requested;
     dbg(lvl_info, "gtkglarea: MSAA enabled with %d samples", gr->msaa_samples);
 }
 
@@ -1603,7 +1772,24 @@ static void msaa_destroy(struct graphics_priv *gr) {
     glDeleteRenderbuffers(1, &gr->msaa_color_rb);
     glDeleteRenderbuffers(1, &gr->msaa_stencil_rb);
     gr->msaa_fbo = gr->msaa_color_rb = gr->msaa_stencil_rb = 0;
+    gr->msaa_alloc_w = gr->msaa_alloc_h = 0;
     gr->msaa_samples = 0;
+}
+
+static void msaa_reconfigure(struct graphics_priv *gr, int samples) {
+    if (samples < 0)
+        samples = 0;
+    if (samples == gr->msaa_requested)
+        return;
+    gr->msaa_requested = samples;
+    if (!gr->glarea || !gtk_widget_get_realized(gr->glarea))
+        return;
+    gtk_gl_area_make_current(GTK_GL_AREA(gr->glarea));
+    msaa_destroy(gr);
+    msaa_setup(gr);
+    msaa_alloc(gr, gr->phys_w, gr->phys_h);
+    map_destroy(gr);
+    queue_render(gr);
 }
 
 /* ----------------------------------------------------------------
@@ -1721,7 +1907,7 @@ static void present_map(struct graphics_priv *gr, float *mvp) {
     cmd.first = 0;
     cmd.count = 6;
     cmd.r = cmd.g = cmd.b = cmd.a = 1.0f;
-    exec_draw_cmds(gr, &cmd, 1, quad, 6, gr->vbo, mvp);
+    exec_draw_cmds(gr, &cmd, 1, quad, 6, gr->vbo, mvp, 0);
 }
 
 /* ----------------------------------------------------------------
@@ -1835,7 +2021,7 @@ static int prepare_draw(struct graphics_priv *gr, DrawCmd *commands, int cmd_cou
     return index_count;
 }
 
-static void draw_commands(struct graphics_priv *gr, DrawCmd *commands, int cmd_count, int merge_strips) {
+static void draw_commands(struct graphics_priv *gr, DrawCmd *commands, int cmd_count, int merge_strips, int clip_pass) {
 
     float last_r = -1, last_g = -1, last_b = -1, last_a = -1;
 
@@ -1844,13 +2030,16 @@ static void draw_commands(struct graphics_priv *gr, DrawCmd *commands, int cmd_c
 
         switch (cmd->type) {
         case CMD_CLIP_ON:
-            glEnable(GL_SCISSOR_TEST);
+            if (clip_pass > 0)
+                glEnable(GL_SCISSOR_TEST);
             continue;
         case CMD_CLIP_OFF:
-            glDisable(GL_SCISSOR_TEST);
+            if (clip_pass > 0)
+                glDisable(GL_SCISSOR_TEST);
             continue;
         case CMD_CLIP_RECT:
-            glScissor(cmd->clip_x, cmd->clip_y, cmd->clip_w, cmd->clip_h);
+            if (clip_pass > 0 && cmd->clip_pass == clip_pass)
+                glScissor(cmd->clip_x, cmd->clip_y, cmd->clip_w, cmd->clip_h);
             continue;
         case CMD_STENCIL_CLEAR:
             glEnable(GL_STENCIL_TEST);
@@ -1945,10 +2134,10 @@ static void finish_draw(struct graphics_priv *gr, int index_count) {
 }
 
 static void exec_draw_cmds(struct graphics_priv *gr, DrawCmd *commands, int cmd_count, Vertex *vertices,
-                           int vertex_count, GLuint vbo, float *mvp) {
+                           int vertex_count, GLuint vbo, float *mvp, int clip_pass) {
     int merge_strips = 0;
     int index_count = prepare_draw(gr, commands, cmd_count, vertices, vertex_count, vbo, mvp, &merge_strips);
-    draw_commands(gr, commands, cmd_count, merge_strips);
+    draw_commands(gr, commands, cmd_count, merge_strips, clip_pass);
     finish_draw(gr, index_count);
 }
 
@@ -1971,7 +2160,7 @@ static void render_overlay(struct graphics_priv *root_gr, struct graphics_priv *
         ov_mvp[12] += tx;
         ov_mvp[13] += ty;
 
-        exec_draw_cmds(root_gr, ov->commands, ov->cmd_count, ov->vertices, ov->vertex_count, root_gr->vbo, ov_mvp);
+        exec_draw_cmds(root_gr, ov->commands, ov->cmd_count, ov->vertices, ov->vertex_count, root_gr->vbo, ov_mvp, 0);
 
         /* Recurse for nested child overlays */
         if (ov->overlays)
@@ -2010,27 +2199,49 @@ static gboolean on_glarea_render(GtkGLArea *glarea, GdkGLContext *context, gpoin
     if (gr->phys_w > 0 && gr->phys_h > 0 && !frame_open)
         map_alloc(gr, map_w, map_h);
 
+    glDisable(GL_SCISSOR_TEST);
     if (gr->map_fbo && !frame_open && (gr->dirty || !gr->map_valid)) {
+        int shift_x = gr->map_shift_x;
+        int shift_y = gr->map_shift_y;
+        int partial = gr->clip_used && gr->map_valid;
         if (gr->bg_gc)
             glClearColor(gr->bg_gc->c.r / 65535.0f, gr->bg_gc->c.g / 65535.0f, gr->bg_gc->c.b / 65535.0f, 1.0f);
         else
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glBindFramebuffer(GL_FRAMEBUFFER, gr->map_msaa_fbo ? gr->map_msaa_fbo : gr->map_fbo);
         glViewport(0, 0, map_w, map_h);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        if (partial)
+            glClear(GL_STENCIL_BUFFER_BIT);
+        else
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        if (!partial)
+            gr->map_shift_x = gr->map_shift_y = 0;
 
         if (gr->vertex_count > 0 || gr->cmd_count > 0) {
-            /* Ortho over the padded drawable rect: x in [-margin, width+margin],
-             * y in [height+margin, -margin] (screen y down). Cull to that rect; it matches the
-             * pan prefetch area, so all retained content is covered. */
             float base[16];
+            float used[16];
             mvp_ortho(base, -(float)gr->render_margin, (float)(gr->width + gr->render_margin),
                       (float)(gr->height + gr->render_margin), -(float)gr->render_margin, -1.0f, 1.0f);
-            int batch_cmds = build_culled_batch(gr, -(float)gr->render_margin - 2.0f, -(float)gr->render_margin - 2.0f,
-                                                (float)(gr->width + gr->render_margin) + 2.0f,
-                                                (float)(gr->height + gr->render_margin) + 2.0f, &batch_verts);
-            if (batch_cmds > 0)
-                exec_draw_cmds(gr, gr->batch_commands, batch_cmds, gr->batch_vertices, batch_verts, gr->vbo, base);
+            memcpy(used, base, sizeof(used));
+            if (partial) {
+                float d[16];
+                mvp_identity(d);
+                d[12] = -(float)shift_x;
+                d[13] = -(float)shift_y;
+                mvp_mul(used, base, d);
+            }
+            int batch_cmds = build_culled_batch(gr, -(float)gr->render_margin - 2.0f - shift_x,
+                                                -(float)gr->render_margin - 2.0f - shift_y,
+                                                (float)(gr->width + gr->render_margin) + 2.0f - shift_x,
+                                                (float)(gr->height + gr->render_margin) + 2.0f - shift_y, &batch_verts);
+            if (batch_cmds > 0) {
+                int passes = partial && gr->clip_passes > 0 ? gr->clip_passes : 1;
+                for (int pass = 1; pass <= passes; pass++) {
+                    glScissor(0, 0, map_w, map_h);
+                    exec_draw_cmds(gr, gr->batch_commands, batch_cmds, gr->batch_vertices, batch_verts, gr->vbo, used,
+                                   partial ? pass : 0);
+                }
+            }
         }
         if (gr->map_msaa_fbo) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, gr->map_msaa_fbo);
@@ -2039,20 +2250,27 @@ static gboolean on_glarea_render(GtkGLArea *glarea, GdkGLContext *context, gpoin
         }
         gr->map_valid = 1;
         gr->dirty = 0;
+        gr->clip_used = 0;
+        gr->clip_passes = 0;
     }
 
-    /* Present the retained map, then the overlays on top of it. */
     if (msaa)
         glBindFramebuffer(GL_FRAMEBUFFER, gr->msaa_fbo);
     else
         glBindFramebuffer(GL_FRAMEBUFFER, screen_fb);
     glViewport(0, 0, gr->phys_w, gr->phys_h);
+    glDisable(GL_SCISSOR_TEST);
 
-    if (gr->bg_gc)
-        glClearColor(gr->bg_gc->c.r / 65535.0f, gr->bg_gc->c.g / 65535.0f, gr->bg_gc->c.b / 65535.0f, 1.0f);
-    else
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    int covered = gr->map_valid && gr->map_tex && !frame_open && gr->display_rotation == 0.0f
+                  && gr->preview_scale == 1.0f && abs(gr->dx + gr->map_shift_x) <= gr->render_margin
+                  && abs(gr->dy + gr->map_shift_y) <= gr->render_margin;
+    if (!covered) {
+        if (gr->bg_gc)
+            glClearColor(gr->bg_gc->c.r / 65535.0f, gr->bg_gc->c.g / 65535.0f, gr->bg_gc->c.b / 65535.0f, 1.0f);
+        else
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    }
 
     if (gr->map_valid && gr->map_tex) {
         float present[16];
@@ -2206,7 +2424,7 @@ static void on_gesture_update(GtkGesture *gesture, GdkEventSequence *sequence, g
             if (this->preview_cx != (float)cx || this->preview_cy != (float)cy) {
                 this->preview_cx = (float)cx;
                 this->preview_cy = (float)cy;
-                gtk_widget_queue_draw(this->glarea);
+                queue_render(this);
             }
         }
         return;
@@ -2276,7 +2494,7 @@ static void on_gesture_zoom_begin(GtkGesture *gesture, GdkEventSequence *sequenc
     gra = navit_get_graphics(this->nav);
     if (gra)
         graphics_overlay_disable(gra, 1);
-    gtk_widget_queue_draw(this->glarea);
+    queue_render(this);
 }
 
 static void on_gesture_zoom_scale_changed(GtkGestureZoom *gesture, double scale, gpointer user_data) {
@@ -2304,7 +2522,7 @@ static void on_gesture_zoom_scale_changed(GtkGestureZoom *gesture, double scale,
         this->pinch_prefetched = 1;
         navit_draw_prefetch(this->nav);
     }
-    gtk_widget_queue_draw(this->glarea);
+    queue_render(this);
 }
 
 static void on_gesture_zoom_end(GtkGesture *gesture, GdkEventSequence *sequence, gpointer user_data) {
@@ -2322,7 +2540,7 @@ static void on_gesture_zoom_end(GtkGesture *gesture, GdkEventSequence *sequence,
     now.x = (int)this->preview_cx;
     now.y = (int)this->preview_cy;
     if (this->preview_scale == 1.0f && base.x == now.x && base.y == now.y) {
-        gtk_widget_queue_draw(this->glarea);
+        queue_render(this);
         return;
     }
     target = navit_pinch_target(this->nav, this->pinch_base_scale, this->preview_scale);
@@ -2413,14 +2631,14 @@ static struct graphics_methods graphics_methods = {
     draw_image,              /* draw_image */
     draw_image_warp,         /* draw_image_warp */
     draw_drag,               /* draw_drag */
-    NULL,                    /* font_new — set from freetype */
+    font_new,                /* font_new */
     gc_new,                  /* gc_new */
     background_gc,           /* background_gc */
     overlay_new,             /* overlay_new */
     image_new,               /* image_new */
     get_data,                /* get_data */
     image_free,              /* image_free */
-    NULL,                    /* get_text_bbox — set from freetype */
+    font_get_text_bbox,      /* get_text_bbox */
     overlay_disable,         /* overlay_disable */
     overlay_resize,          /* overlay_resize */
     set_attr,                /* set_attr */
@@ -2429,20 +2647,27 @@ static struct graphics_methods graphics_methods = {
     get_dpi,                 /* get_dpi */
     draw_polygon_with_holes, /* draw_polygon_with_holes */
     set_display_rotation,    /* set_display_rotation */
-    NULL,                    /* set_clip */
-    NULL,                    /* set_clip_rects */
-    NULL,                    /* clear_clip */
-    NULL,                    /* scroll */
-    NULL,                    /* freeze_display_rotation */
+    set_clip,                /* set_clip */
+    set_clip_rects,          /* set_clip_rects */
+    clear_clip,              /* clear_clip */
+    scroll,                  /* scroll */
+    freeze_display_rotation, /* freeze_display_rotation */
     set_clipboard,           /* set_clipboard */
 };
 
-static struct graphics_priv *graphics_gtkglarea_new_helper(struct graphics_methods *meth) {
-    struct font_priv *(*font_freetype_new)(void *meth);
-    font_freetype_new = plugin_get_category_font("freetype");
-    if (!font_freetype_new)
-        return NULL;
+static struct font_provider *create_font_provider(void) {
+    struct font_provider *provider = NULL;
+    if (!g_getenv("NAVIT_GTKGL_NO_FREETYPE"))
+        provider = font_provider_freetype_new();
+    if (!provider)
+        provider = font_provider_pango_new();
+    return provider;
+}
 
+static struct graphics_priv *graphics_gtkglarea_new_helper(struct graphics_methods *meth,
+                                                           struct font_provider *font_provider) {
+    if (!font_provider)
+        return NULL;
     struct graphics_priv *this = g_new0(struct graphics_priv, 1);
     /* Overlays start enabled, matching the opengl/egl backends. g_new0 would leave this at 0,
      * which the render_overlay/draw guards read as disabled, so a cursor (or any overlay created
@@ -2452,13 +2677,8 @@ static struct graphics_priv *graphics_gtkglarea_new_helper(struct graphics_metho
     this->vertices = g_new(Vertex, MAX_VERTICES);
     this->cmd_capacity = MAX_VERTICES / 3;
     this->commands = g_new(DrawCmd, MAX_VERTICES / 3);
-    font_freetype_new(&this->freetype_methods);
+    this->font_provider = font_provider;
     *meth = graphics_methods;
-    meth->font_new = (struct graphics_font_priv
-                      * (*)(struct graphics_priv *, struct graphics_font_methods *, char *, int,
-                            int)) this->freetype_methods.font_new;
-    meth->get_text_bbox = (void (*)(struct graphics_priv *, struct graphics_font_priv *, char *, int, int,
-                                    struct point *, int))this->freetype_methods.get_text_bbox;
     return this;
 }
 
@@ -2469,9 +2689,13 @@ static struct graphics_priv *graphics_gtkglarea_new(struct navit *nav, struct gr
     if (!event_request_system("glib", "graphics_gtkglarea_new"))
         return NULL;
 
-    struct graphics_priv *this = graphics_gtkglarea_new_helper(meth);
-    if (!this)
+    struct font_provider *provider = create_font_provider();
+    struct graphics_priv *this = graphics_gtkglarea_new_helper(meth, provider);
+    if (!this) {
+        if (provider)
+            provider->destroy(provider->priv);
         return NULL;
+    }
 
     this->nav = nav;
     this->cbl = cbl;
@@ -2485,6 +2709,8 @@ static struct graphics_priv *graphics_gtkglarea_new(struct navit *nav, struct gr
         this->win_h = attr->u.num;
     if ((attr = attr_search(attrs, attr_timeout)))
         this->delay = attr->u.num;
+    if ((attr = attr_search(attrs, attr_msaa_samples)))
+        this->msaa_requested = attr->u.num > 0 ? attr->u.num : 0;
 
     /* Create GtkGLArea with GLES 2.0 context */
     this->glarea = gtk_gl_area_new();

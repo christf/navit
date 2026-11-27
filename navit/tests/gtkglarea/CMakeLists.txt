@@ -35,3 +35,9 @@ add_test(NAME gtkglarea_linewidth
     COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-screen 0 1024x768x24"
             $<TARGET_FILE:navit_gtkglarea_test> ${CMAKE_BINARY_DIR}/navit)
 set_tests_properties(gtkglarea_linewidth PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
+add_test(NAME gtkglarea_font_fallback
+    COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-screen 0 1024x768x24"
+            $<TARGET_FILE:navit_gtkglarea_test> ${CMAKE_BINARY_DIR}/navit)
+set_tests_properties(gtkglarea_font_fallback PROPERTIES ENVIRONMENT "NAVIT_GTKGL_NO_FREETYPE=1" TIMEOUT 120
+    SKIP_RETURN_CODE 77)

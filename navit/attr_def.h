@@ -78,7 +78,7 @@ ATTR(offroad)
 ATTR(vocabulary_name)
 ATTR(vocabulary_name_systematic)
 ATTR(vocabulary_distances)
-ATTR_UNUSED
+ATTR(msaa_samples)
 ATTR(antialias)
 ATTR(order_delta)
 ATTR(baudrate)

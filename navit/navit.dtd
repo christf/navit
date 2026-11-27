@@ -40,6 +40,7 @@
 <!ELEMENT graphics EMPTY>
 <!ATTLIST graphics type CDATA #REQUIRED>
 <!ATTLIST graphics event_loop_system CDATA #IMPLIED>
+<!ATTLIST graphics msaa_samples CDATA #IMPLIED>
 <!ELEMENT vehicle (log*)>
 <!ATTLIST vehicle name CDATA #REQUIRED>
 <!ATTLIST vehicle source CDATA #REQUIRED>

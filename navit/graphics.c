@@ -1365,8 +1365,8 @@ void graphics_draw_image(struct graphics *this_, struct graphics_gc *gc, struct 
  * @returns <>
  * @author Martin Schaller (04/2008)
  */
-static void graphics_draw_image_warp(struct graphics *this_, struct graphics_gc *gc, struct point *p, int count,
-                                     struct graphics_image *img) {
+void graphics_draw_image_warp(struct graphics *this_, struct graphics_gc *gc, struct point *p, int count,
+                              struct graphics_image *img) {
     if (this_->meth.draw_image_warp) {
         struct point *p_scaled;
         int a;

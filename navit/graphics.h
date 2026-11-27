@@ -285,6 +285,8 @@ void graphics_get_text_bbox(struct graphics *this_, struct graphics_font *font, 
 void graphics_overlay_disable(struct graphics *this_, int disable);
 int graphics_is_disabled(struct graphics *this_);
 void graphics_draw_image(struct graphics *this_, struct graphics_gc *gc, struct point *p, struct graphics_image *img);
+void graphics_draw_image_warp(struct graphics *this_, struct graphics_gc *gc, struct point *p, int count,
+                              struct graphics_image *img);
 int graphics_draw_drag(struct graphics *this_, struct point *p);
 void graphics_set_display_rotation(struct graphics *this_, double angle_degrees, int center_x, int center_y);
 void graphics_freeze_display_rotation(struct graphics *this_);

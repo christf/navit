@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "atom.h"
 #include "attr.h"
 #include "color.h"
 #include "debug.h"
@@ -539,7 +540,7 @@ static void test_concave_polygon_no_overcover(struct graphics *gra, GtkWidget *g
 }
 
 /* GtkGLArea's own framebuffer is single-sampled and its API offers no multisampling, so the backend renders the scene
- * into an off-screen 4x multisampled FBO and resolves it. Without that every polygon edge is a hard step and closely
+ * into an off-screen multisampled FBO and resolves it. Without that every polygon edge is a hard step and closely
  * spaced parallel lines (train tracks, road plus sidewalk) beat into a moire pattern. Draw a filled triangle with a
  * 45-degree hypotenuse; a coverage-based rasteriser leaves pixels there whose luminance lies strictly between the black
  * background and the white fill, a hard single-sampled rasteriser does not. */
@@ -604,10 +605,352 @@ static void test_msaa_antialiasing(struct graphics *gra, GtkWidget *glarea) {
         PASS("msaa_antialiasing");
 }
 
+static void clear_to_black(struct graphics *gra) {
+    struct color black = {0, 0, 0, 0xffff};
+    struct graphics_gc *bg = graphics_gc_new(gra);
+    graphics_gc_set_background(bg, &black);
+    graphics_background_gc(gra, bg);
+    graphics_draw_mode(gra, draw_mode_begin_clear);
+    graphics_draw_mode(gra, draw_mode_end);
+}
+
+static void clear_and_present(struct graphics *gra, GtkWidget *glarea) {
+    struct color black = {0, 0, 0, 0xffff};
+    struct graphics_gc *gc = graphics_gc_new(gra);
+    struct point p = {0, 0};
+    graphics_gc_set_foreground(gc, &black);
+    clear_to_black(gra);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_rectangle(gra, gc, &p, gtk_widget_get_width(glarea), gtk_widget_get_height(glarea));
+    graphics_draw_mode(gra, draw_mode_end);
+    render_once(gra, glarea);
+}
+
+static struct graphics_image *make_test_image(struct graphics *gra) {
+    const char *path = g_getenv("NAVIT_GTKGL_NO_FREETYPE") ? "/tmp/navit_gtkglarea_texture_fallback.png"
+                                                           : "/tmp/navit_gtkglarea_texture.png";
+    GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 64, 16);
+    unsigned char *data;
+    int stride, x, y;
+    if (!pixbuf)
+        return NULL;
+    data = gdk_pixbuf_get_pixels(pixbuf);
+    stride = gdk_pixbuf_get_rowstride(pixbuf);
+    for (y = 0; y < 16; y++) {
+        unsigned char *row = data + y * stride;
+        for (x = 0; x < 64; x++, row += 4) {
+            row[0] = x < 32 ? 255 : 0;
+            row[1] = 0;
+            row[2] = x < 32 ? 0 : 255;
+            row[3] = 255;
+        }
+    }
+    if (!gdk_pixbuf_save(pixbuf, path, "png", NULL, NULL)) {
+        g_object_unref(pixbuf);
+        printf("  SKIP: cannot write %s\n", path);
+        return NULL;
+    }
+    g_object_unref(pixbuf);
+    return graphics_image_new(gra, (char *)path);
+}
+
+static void test_gc_texture(struct graphics *gra, GtkWidget *glarea) {
+    int w = gtk_widget_get_width(GTK_WIDGET(glarea));
+    int h = gtk_widget_get_height(GTK_WIDGET(glarea));
+    struct graphics_image *img;
+    struct graphics_gc *gc;
+    struct color white = {0xffff, 0xffff, 0xffff, 0xffff};
+    struct point rect[4];
+    unsigned char left[3], right[3];
+    int x0, y0;
+    if (w <= 0 || h <= 0) {
+        g_skipped = 1;
+        return;
+    }
+    img = make_test_image(gra);
+    if (!img) {
+        g_skipped = 1;
+        printf("  SKIP: test image could not be loaded\n");
+        return;
+    }
+    x0 = ((w / 2 - 32) / 64) * 64;
+    y0 = h / 2 - 8;
+    rect[0] = (struct point){x0, y0};
+    rect[1] = (struct point){x0 + 64, y0};
+    rect[2] = (struct point){x0 + 64, y0 + 16};
+    rect[3] = (struct point){x0, y0 + 16};
+    clear_to_black(gra);
+    gc = graphics_gc_new(gra);
+    graphics_gc_set_foreground(gc, &white);
+    graphics_gc_set_texture(gc, img);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    read_pixel(&g_fb, (struct point){x0 + 8, y0 + 8}, left);
+    read_pixel(&g_fb, (struct point){x0 + 56, y0 + 8}, right);
+    printf("  textured polygon left=(%u,%u,%u) right=(%u,%u,%u)\n", left[0], left[1], left[2], right[0], right[1],
+           right[2]);
+    CHECK(left[0] > left[2] + 40, "polygon texture left side is not red");
+    CHECK(right[2] > right[0] + 40, "polygon texture right side is not blue");
+    if (g_failures == 0)
+        PASS("gc_texture");
+}
+
+static void test_draw_image_warp(struct graphics *gra, GtkWidget *glarea) {
+    int w = gtk_widget_get_width(GTK_WIDGET(glarea));
+    int h = gtk_widget_get_height(GTK_WIDGET(glarea));
+    struct graphics_image *img;
+    struct graphics_gc *gc;
+    struct color white = {0xffff, 0xffff, 0xffff, 0xffff};
+    struct point p[3];
+    unsigned char left[3], right[3], outside[3];
+    int x0, y0;
+    if (w <= 0 || h <= 0) {
+        g_skipped = 1;
+        return;
+    }
+    img = make_test_image(gra);
+    if (!img) {
+        g_skipped = 1;
+        return;
+    }
+    x0 = w / 2 - 64;
+    y0 = h / 2 - 16;
+    p[0] = (struct point){x0, y0};
+    p[1] = (struct point){x0 + 128, y0};
+    p[2] = (struct point){x0, y0 + 32};
+    clear_to_black(gra);
+    gc = graphics_gc_new(gra);
+    graphics_gc_set_foreground(gc, &white);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_image_warp(gra, gc, p, 3, img);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    read_pixel(&g_fb, (struct point){x0 + 16, y0 + 16}, left);
+    read_pixel(&g_fb, (struct point){x0 + 112, y0 + 16}, right);
+    read_pixel(&g_fb, (struct point){x0 + 132, y0 + 16}, outside);
+    printf("  warped image left=(%u,%u,%u) right=(%u,%u,%u) outside=(%u,%u,%u)\n", left[0], left[1], left[2], right[0],
+           right[1], right[2], outside[0], outside[1], outside[2]);
+    CHECK(left[0] > left[2] + 40, "warped image left side is not red");
+    CHECK(right[2] > right[0] + 40, "warped image right side is not blue");
+    CHECK(outside[0] < 40 && outside[2] < 40, "warped image extends beyond its basis vectors");
+    if (g_failures == 0)
+        PASS("draw_image_warp");
+}
+
+static void test_scroll_and_clip(struct graphics *gra, GtkWidget *glarea) {
+    int w = gtk_widget_get_width(GTK_WIDGET(glarea));
+    int h = gtk_widget_get_height(GTK_WIDGET(glarea));
+    int margin = (w > h ? w : h) / 2;
+    struct color white = {0xffff, 0xffff, 0xffff, 0xffff};
+    struct graphics_gc *gc = graphics_gc_new(gra);
+    struct point rect[4];
+    unsigned char old[3], shifted[3], centre[3], outside[3], overlap[3];
+    struct point clip, clip2;
+    struct color half_white = {0xffff, 0xffff, 0xffff, 0x8000};
+    int x = w / 2 - 20;
+    int y = h / 2 - 10;
+    if (w <= 0 || h <= 0) {
+        g_skipped = 1;
+        return;
+    }
+    graphics_gc_set_foreground(gc, &white);
+    rect[0] = (struct point){x, y};
+    rect[1] = (struct point){x + 40, y};
+    rect[2] = (struct point){x + 40, y + 20};
+    rect[3] = (struct point){x, y + 20};
+    clear_and_present(gra, glarea);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    CHECK(graphics_scroll(gra, 40, 0), "graphics_scroll returned false");
+    render_once(gra, glarea);
+    read_pixel(&g_fb, (struct point){x + 20, y + 10}, old);
+    read_pixel(&g_fb, (struct point){x + 60, y + 10}, shifted);
+    CHECK(!pixel_is_stroke(&g_fb, readback_row(&g_fb, y + 10), x + 20), "scrolled-away pixel is still lit");
+    CHECK(shifted[0] > 40, "scrolled content did not appear 40px to the right");
+    printf("  scroll old=(%u,%u,%u) shifted=(%u,%u,%u)\n", old[0], old[1], old[2], shifted[0], shifted[1], shifted[2]);
+    graphics_scroll(gra, -40, 0);
+
+    rect[0] = (struct point){w / 2 - 80, h / 2 - 10};
+    rect[1] = (struct point){w / 2 + 80, h / 2 - 10};
+    rect[2] = (struct point){w / 2 + 80, h / 2 + 10};
+    rect[3] = (struct point){w / 2 - 80, h / 2 + 10};
+    clip = (struct point){margin + w / 2 - 30, margin + h / 2 - 20};
+    clear_and_present(gra, glarea);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_set_clip_rect(gra, &clip, 60, 40);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_clear_clip(gra);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    read_pixel(&g_fb, (struct point){w / 2, h / 2}, centre);
+    read_pixel(&g_fb, (struct point){w / 2 - 60, h / 2}, outside);
+    printf("  clip centre=(%u,%u,%u) outside=(%u,%u,%u)\n", centre[0], centre[1], centre[2], outside[0], outside[1],
+           outside[2]);
+    CHECK(pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2), "clipped rectangle is not lit inside clip");
+    CHECK(!pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2 - 60), "drawing escaped the clip rectangle");
+
+    rect[0] = (struct point){w / 2 - 90, h / 2 - 15};
+    rect[1] = (struct point){w / 2 + 90, h / 2 - 15};
+    rect[2] = (struct point){w / 2 + 90, h / 2 + 15};
+    rect[3] = (struct point){w / 2 - 90, h / 2 + 15};
+    clip = (struct point){margin + w / 2 - 80, margin + h / 2 - 20};
+    clip2 = (struct point){margin + w / 2 + 40, margin + h / 2 - 20};
+    clear_and_present(gra, glarea);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_set_clip_rects(gra, &clip, 40, 40, &clip2, 40, 40);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_clear_clip(gra);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    CHECK(pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2 - 60), "first clip rectangle is not lit");
+    CHECK(pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2 + 60), "second clip rectangle is not lit");
+    CHECK(!pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2), "two clip rectangles leaked into the gap");
+
+    clip = (struct point){margin + w / 2 - 60, margin + h / 2 - 20};
+    clip2 = (struct point){margin + w / 2 - 20, margin + h / 2 - 20};
+    clear_and_present(gra, glarea);
+    graphics_gc_set_foreground(gc, &half_white);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_set_clip_rects(gra, &clip, 80, 40, &clip2, 80, 40);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_clear_clip(gra);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    read_pixel(&g_fb, (struct point){w / 2, h / 2}, overlap);
+    printf("  clip overlap rgb=(%u,%u,%u)\n", overlap[0], overlap[1], overlap[2]);
+    CHECK(overlap[0] > 80 && overlap[0] < 170, "overlapping clip rectangles blended twice");
+
+    clip = (struct point){margin - 1000, margin + h / 2 - 20};
+    clear_and_present(gra, glarea);
+    graphics_gc_set_foreground(gc, &white);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_set_clip_rect(gra, &clip, 10, 10);
+    graphics_draw_polygon_clipped(gra, gc, rect, 4);
+    graphics_clear_clip(gra);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    CHECK(!pixel_is_stroke(&g_fb, readback_row(&g_fb, h / 2), w / 2), "clipped-out rectangle drew unclipped");
+    if (g_failures == 0)
+        PASS("scroll_and_clip");
+}
+
+static void test_text_provider(struct graphics *gra, GtkWidget *glarea) {
+    int w = gtk_widget_get_width(GTK_WIDGET(glarea));
+    int h = gtk_widget_get_height(GTK_WIDGET(glarea));
+    struct graphics_gc *gc;
+    struct graphics_font *font;
+    struct color white = {0xffff, 0xffff, 0xffff, 0xffff};
+    struct color red = {0xffff, 0, 0, 0xffff};
+    struct point p = {w / 2 - 40, h / 2 - 20};
+    struct point bbox[4];
+    unsigned char rgb[3];
+    int minx, maxx, miny, maxy, lit = 0, left = 0, middle = 0, right = 0, x, y, found = 0;
+    char *text = "NAV";
+    if (w <= 0 || h <= 0) {
+        g_skipped = 1;
+        return;
+    }
+    font = graphics_named_font_new(gra, "DejaVu Sans", 24 * 64, 0);
+    if (!font) {
+        g_skipped = 1;
+        printf("  SKIP: font_new failed\n");
+        return;
+    }
+    graphics_get_text_bbox(gra, font, text, 0x10000, 0, bbox, 0);
+    minx = maxx = bbox[0].x;
+    miny = maxy = bbox[0].y;
+    for (int i = 1; i < 4; i++) {
+        if (bbox[i].x < minx)
+            minx = bbox[i].x;
+        if (bbox[i].x > maxx)
+            maxx = bbox[i].x;
+        if (bbox[i].y < miny)
+            miny = bbox[i].y;
+        if (bbox[i].y > maxy)
+            maxy = bbox[i].y;
+    }
+    clear_to_black(gra);
+    gc = graphics_gc_new(gra);
+    graphics_gc_set_foreground(gc, &white);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_text(gra, gc, NULL, font, text, &p, 0x10000, 0);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    for (y = p.y + miny - 2; y <= p.y + maxy + 2 && y < g_fb.h; y++) {
+        for (x = p.x + minx - 2; x <= p.x + maxx + 2 && x < g_fb.w; x++) {
+            if (pixel_is_stroke(&g_fb, readback_row(&g_fb, y), x)) {
+                lit++;
+                if (x < p.x + minx + (maxx - minx) / 3)
+                    left++;
+                else if (x < p.x + minx + 2 * (maxx - minx) / 3)
+                    middle++;
+                else
+                    right++;
+            }
+        }
+    }
+    printf("  text bbox %dx%d, %d lit pixels (%d/%d/%d)\n", maxx - minx, maxy - miny, lit, left, middle, right);
+    CHECK(maxx - minx > 10 && maxy - miny > 5, "text bbox is empty");
+    CHECK(lit > 20, "font provider rendered only %d pixels", lit);
+    CHECK(left > 5 && middle > 5 && right > 5, "glyphs did not advance across the text bbox");
+
+    clear_to_black(gra);
+    graphics_gc_set_foreground(gc, &red);
+    graphics_draw_mode(gra, draw_mode_begin);
+    graphics_draw_text(gra, gc, NULL, font, text, &p, 0x10000, 0);
+    graphics_draw_mode(gra, draw_mode_end);
+    if (!render_once(gra, glarea) || !g_fb.rgba) {
+        g_skipped = 1;
+        return;
+    }
+    for (y = p.y + miny - 2; y <= p.y + maxy + 2 && y < g_fb.h && !found; y++) {
+        for (x = p.x + minx - 2; x <= p.x + maxx + 2 && x < g_fb.w; x++) {
+            if (pixel_is_stroke(&g_fb, readback_row(&g_fb, y), x)) {
+                read_pixel(&g_fb, (struct point){x, y}, rgb);
+                printf("  red text pixel rgb=(%u,%u,%u)\n", rgb[0], rgb[1], rgb[2]);
+                found = 1;
+                break;
+            }
+        }
+    }
+    CHECK(found && rgb[0] > 100 && rgb[1] < 50 && rgb[2] < 50, "text color channels are swapped");
+    if (g_failures == 0)
+        PASS("text_provider");
+}
+
 int main(int argc, char **argv) {
     const char *libdir = argc > 1 ? argv[1] : ".";
 
     main_init("test_gtkglarea");
+    atom_init();
     debug_init("test_gtkglarea");
     file_init();
     geom_init();
@@ -643,7 +986,9 @@ int main(int argc, char **argv) {
     h.u.num = 600;
     struct attr t = {attr_type};
     t.u.str = "gtkglarea";
-    struct attr *gattrs[] = {&t, &w, &h, NULL};
+    struct attr msaa = {attr_msaa_samples};
+    msaa.u.num = 2;
+    struct attr *gattrs[] = {&t, &w, &h, &msaa, NULL};
     struct attr parent = {attr_type};
     parent.u.navit = nav;
     struct graphics *gra = graphics_new(&parent, gattrs);
@@ -696,6 +1041,10 @@ int main(int argc, char **argv) {
     test_speed_warner_colours(gra, glarea);
     test_concave_polygon_no_overcover(gra, glarea);
     test_msaa_antialiasing(gra, glarea);
+    test_gc_texture(gra, glarea);
+    test_draw_image_warp(gra, glarea);
+    test_scroll_and_clip(gra, glarea);
+    test_text_provider(gra, glarea);
 
     free(g_fb.rgba);
     printf("failures: %d\n", g_failures);
