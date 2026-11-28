@@ -221,6 +221,7 @@ struct route {
     struct vehicleprofile *vehicleprofile; /**< Routing preferences */
     int route_status;                      /**< Route Status */
     int link_path;                         /**< Link paths over multiple waypoints together */
+    int pos_blocked_retry;                 /**< Whether blocked-position recovery has already been attempted */
     struct pcoord pc;
     struct vehicle *v;
 };
@@ -264,6 +265,7 @@ static int route_value_seg(struct vehicleprofile *profile, struct route_graph_po
                            struct route_graph_segment *over, int dir);
 static void route_graph_init(struct route_graph *this, struct route_info *dst, struct vehicleprofile *profile);
 static void route_graph_reset(struct route_graph *this);
+static void route_info_distances(struct route_info *ri, enum projection pro);
 
 /**
  * @brief Returns the projection used for this route
@@ -752,8 +754,38 @@ static void route_path_update_done(struct route *this, int new_graph) {
             route_status.u.num = route_status_path_done_incremental;
         else
             route_status.u.num = route_status_path_done_new;
-    } else
+    } else {
+        /*
+         * A tracking-derived position can carry a direction constraint which
+         * leaves neither end of the snapped segment usable after a graph
+         * rebuild. Retry once from the same physical position without that
+         * direction constraint.
+         */
+        if (prev_dst == this->pos && this->pos && this->pos->street && !this->pos_blocked_retry) {
+            struct pcoord retry_pc;
+            struct route_info *retry_pos;
+
+            retry_pc.pro = map_projection(this->pos->street->item.map);
+            retry_pc.x = this->pos->c.x;
+            retry_pc.y = this->pos->c.y;
+            this->pos_blocked_retry = 1;
+
+            retry_pos = route_find_nearest_street(this->vehicleprofile, this->ms, &retry_pc);
+            if (retry_pos) {
+                route_info_distances(retry_pos, retry_pc.pro);
+                retry_pos->street_direction = 0;
+                route_info_free(this->pos);
+                this->pos = retry_pos;
+
+                route_graph_reset(this->graph);
+                route_graph_init(this->graph, this->current_dst, this->vehicleprofile);
+                route_graph_compute_shortest_path(this->graph, this->vehicleprofile,
+                                                  this->route_graph_flood_done_cb);
+                return;
+            }
+        }
         route_status.u.num = route_status_not_found;
+    }
     this->link_path = 0;
     route_set_attr(this, &route_status);
 }
@@ -870,6 +902,7 @@ static int route_set_position_flags(struct route *this, struct pcoord *pos, enum
         return 0;
 
     this->pos->street_direction = 0;
+    this->pos_blocked_retry = 0;
     dbg(lvl_debug, "this->pos=%p", this->pos);
     route_info_distances(this->pos, pos->pro);
     route_path_update_flags(this, flags);
@@ -928,6 +961,7 @@ void route_set_position_from_tracking(struct route *this, struct tracking *track
         ret->street ? ret->street->c[ret->street->count - 1].x : 0,
         ret->street ? ret->street->c[ret->street->count - 1].y : 0);
     this->pos = ret;
+    this->pos_blocked_retry = 0;
     if (this->destinations)
         route_path_update(this, 0, 1);
     dbg(lvl_info, "ret");
@@ -1081,9 +1115,13 @@ static void route_info_free_g(struct route_info *inf, void *unused) {
     route_info_free(inf);
 }
 
+static void route_free_destination_list(GList *list) {
+    g_list_foreach(list, (GFunc)route_info_free_g, NULL);
+    g_list_free(list);
+}
+
 static void route_clear_destinations(struct route *this_) {
-    g_list_foreach(this_->destinations, (GFunc)route_info_free_g, NULL);
-    g_list_free(this_->destinations);
+    route_free_destination_list(this_->destinations);
     this_->destinations = NULL;
 }
 
@@ -1102,21 +1140,36 @@ static void route_clear_destinations(struct route *this_) {
 void route_set_destinations(struct route *this, struct pcoord *dst, int count, int async) {
     struct attr route_status;
     struct route_info *dsti;
+    GList *new_destinations = NULL;
+    GList *old_destinations;
     int i;
     route_status.type = attr_route_status;
 
     profile(0, NULL);
-    route_clear_destinations(this);
     if (dst && count) {
         for (i = 0; i < count; i++) {
             dsti = route_find_nearest_street(this->vehicleprofile, this->ms, &dst[i]);
-            if (dsti) {
-                route_info_distances(dsti, dst->pro);
-                this->destinations = g_list_append(this->destinations, dsti);
+            if (!dsti) {
+                route_free_destination_list(new_destinations);
+                profile(0, "end");
+                return;
             }
+            route_info_distances(dsti, dst[i].pro);
+            new_destinations = g_list_append(new_destinations, dsti);
         }
+
+        old_destinations = this->destinations;
+        this->destinations = new_destinations;
+        this->current_dst = route_get_dst(this);
+        this->link_path = 0;
+        this->pos_blocked_retry = 0;
+        route_free_destination_list(old_destinations);
         route_status.u.num = route_status_destination_set;
     } else {
+        route_clear_destinations(this);
+        this->current_dst = NULL;
+        this->link_path = 0;
+        this->pos_blocked_retry = 0;
         this->reached_destinations_count = 0;
         route_status.u.num = route_status_no_destination;
     }
@@ -1127,7 +1180,6 @@ void route_set_destinations(struct route *this, struct pcoord *dst, int count, i
     /* The graph has to be destroyed and set to NULL, otherwise route_path_update() doesn't work */
     route_graph_destroy(this->graph);
     this->graph = NULL;
-    this->current_dst = route_get_dst(this);
     route_path_update(this, 1, async);
     profile(0, "end");
 }
